@@ -50,9 +50,11 @@ def pictures(text):
     return re.sub(r"<img\b[^>]*?\bsrc=[\"']([^\"']+)[\"'][^>]*>", r"\1", text)
 
 
-def for_discord(post, parent=None):
+def for_discord(post, parent=None, title=None):
     """`parent` is the name and the Discord address of what `post` replies to."""
     body = outside_code(pictures, post.body).strip()
+    if title:
+        body = f"## {title}\n{body}"
     footer = f"-# [{plain(post.author)} on GitHub](<{post.url}>)"
     if parent:
         footer += f", replying to [{plain(parent[0])}](<{parent[1]}>)"
