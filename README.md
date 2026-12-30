@@ -15,10 +15,10 @@ Every category on GitHub has its place on Discord:
 
 | GitHub category | Discord channel |
 | --- | --- |
-| Announcements | the text channel `#announcements`, with a thread for the replies to each |
+| Announcements | the text channel `#announcements`, where each message is a topic, with a thread for the replies |
 | Q&A | the forum `#help` |
 | General | the forum `#general-topics` |
-| Polls | the forum `#polls`, with a link to vote on GitHub |
+| Polls | the forum `#polls` |
 | any other, also a new one | a forum with the name of the category |
 
 The bot makes the forums that are missing. If one is deleted on Discord, it
@@ -26,12 +26,15 @@ stays deleted, and its category is not copied anymore. A forum can get another
 name on Discord without losing its category.
 
 - **Topics.** A new discussion becomes a forum post and a new forum post becomes a
-  discussion, each with a link to the other. Announcements and polls start on
-  GitHub only. Topics that were more than a week
+  discussion, each with a link to the other. So does a message in `#announcements`,
+  whose first line is the title. Topics that were more than a week
   old when the bot first saw them are left alone.
 - **Replies** are copied both ways, for as long as the topic exists. On GitHub, a
   reply to a message goes under the comment it belongs to. On Discord it is a
   message that names and links what it replies to.
+- **Polls** are copied as a list of options with a link to vote, since neither
+  side lets a program vote for somebody. GitHub doesn't let a program start a poll
+  either, so one from Discord is an ordinary discussion under General.
 - **Edits** of a post and of a title change the copy.
 - **Deleting** a reply deletes its copy. Deleting only the copy leaves the
   original, and the bot does not copy it again. A deleted topic stays in the
@@ -90,7 +93,8 @@ The *Bot* workflow publishes the image after each change on
 *Package settings → Change visibility*. To take a new version, pull the
 image again and restart the container.
 
-Which category goes where is in `NAMES`, `CLOSED` and `TEXT` in `on_discord.py`.
+Which category goes where is in `NAMES` and `TEXT` in `on_discord.py`,
+and `INSTEAD` in `on_github.py`.
 
 ## How it works
 

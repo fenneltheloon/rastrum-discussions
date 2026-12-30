@@ -147,6 +147,8 @@ class World:
             if not thread:
                 self.news.append(message | {"channel_id": NEWS})
             return answer(message)
+        if path == f"/channels/{NEWS}/messages":
+            return answer(self.news[::-1])
         if found := re.fullmatch(rf"/channels/{NEWS}/messages/(\d+)(/threads)?", path):
             message = next((m for m in self.news if m["id"] == found[1]), None)
             if found[2]:
@@ -224,7 +226,7 @@ class World:
         if put:
             self.writes.append(("GitHub", re.search(r"\{ ?\n?\s*(\w+)", query[query.index(")") :])[1], put))
         if query == on_github.REPOSITORY:
-            return {"repository": {"id": "R", "discussionCategories": {"nodes": [{"id": "C", "slug": c, "name": c.title(), "description": "What."} for c in self.categories]}}}
+            return {"repository": {"id": "R", "discussionCategories": {"nodes": [{"id": f"C-{c}", "slug": c, "name": c.title(), "description": "What."} for c in self.categories]}}}
         if query == on_github.TOPIC:
             node = self.discussions.get(given["number"])
             if not node:
@@ -496,8 +498,6 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(made), ["help", "ideas", "general-topics", "polls"])
         self.assertEqual(made["ideas"]["parent_id"], 100000000000000008)
         self.assertIn("published on GitHub", made["ideas"]["topic"])
-        self.assertEqual([bool(f["permission_overwrites"]) for f in made.values()], [False, False, False, True])
-        self.assertEqual(int(made["polls"]["permission_overwrites"][0]["deny"]), 1 << 11)
         number = self.world.discussion("Idea", "x", "ideas")
         await self.sync(number)
         self.assertEqual(len(self.world.threads), 1)
@@ -538,6 +538,35 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.world.writes[made:], [])
         self.assertEqual(len(self.bridge.store.posts(str(number))), 3)
 
+    async def test_announcement_on_discord(self):
+        await self.match("q-a", "announcements")
+        thread = self.world.message(None, "## **Version 2**\nIt is here.")["id"]
+        self.world.news.append(self.world.message(None, "x") | {"id": thread, "channel_id": NEWS, "content": "## **Version 2**\nIt is here."})
+        old = self.world.message(None, "Old", timestamp="x")
+        old |= {"id": str(discord.utils.time_snowflake(NOW - timedelta(days=9))), "channel_id": NEWS, "timestamp": (NOW - timedelta(days=9)).isoformat()}
+        self.world.news.append(old)
+        self.assertEqual(await self.discord.recent(), [old["id"], thread])
+        await self.sync(old["id"])
+        self.assertEqual(self.world.writes, [])
+        await self.sync(thread)
+        made = self.world.discussions[300]
+        self.assertEqual(made["title"], "Version 2")
+        self.assertTrue(made["body"].endswith("## **Version 2**\nIt is here."))
+        self.assertEqual(self.world.threads[thread]["name"], "Version 2")
+        self.assertIn("on GitHub", self.world.said(thread)[-1])
+        self.world.comment(300, "Thanks")
+        self.world.message(thread, "Great")
+        self.world.news[0].update(content="## Version 2\nIt is out.", edited_timestamp=self.world.tick())
+        await self.sync(300)
+        self.assertEqual(len(self.world.said(thread)), 4)
+        self.assertEqual(len(self.world.bodies(300)), 2)
+        self.assertTrue(made["body"].endswith("It is out."))
+        done = len(self.world.writes)
+        self.restart()
+        self.discord.store = self.bridge.store
+        await self.sync(300)
+        self.assertEqual(self.world.writes[done:], [])
+
     async def test_forum_refused(self):
         self.world.refuse = "forum"
         await self.match("q-a", "ideas")
@@ -553,10 +582,20 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         await self.sync(number)
         (thread, made), = self.world.threads.items()
         self.assertTrue(made["messages"][0]["content"].startswith("**Which?** ([vote on GitHub](https://github.com/o/r/discussions/300))\n- C\n- G\n-#"))
-        mine = self.world.thread("Mine", "x")
+        # From Discord, where GitHub has no polls for programs.
+        poll = {"question": {"text": "Beams?"}, "answers": [{"answer_id": 1, "poll_media": {"text": "Yes"}},
+                {"answer_id": 2, "poll_media": {"text": "No"}}], "expiry": NOW.isoformat(), "allow_multiselect": False, "layout_type": 1}  # fmt: skip
+        mine = self.world.thread("Mine", "", poll=poll)
         self.world.threads[mine]["forum"] = str(self.discord.forums["polls"])
-        await self.sync(mine)
+        with self.assertRaises(on_github.GitHubError):
+            await self.bridge.sync(mine)
         self.assertEqual(len(self.world.discussions), 1)
+        await self.match("q-a", "polls", "general")
+        await self.sync(mine)
+        copy = self.world.discussions[301]
+        self.assertIn("**Beams?** ([vote on Discord](", copy["body"])
+        self.assertTrue(copy["body"].endswith("\n- Yes\n- No"))
+        self.assertEqual(self.world.writes[-2][2]["categoryId"], "C-general")
 
     async def test_missing_intent(self):
         self.world.intent = False

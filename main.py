@@ -15,7 +15,7 @@ import aiohttp
 import discord
 
 from bridge import Bridge, SetupError, Store
-from on_discord import Discord
+from on_discord import TEXT, Discord
 from on_github import GitHub, GitHubError
 
 GUILD = "1587723254880014481"
@@ -93,18 +93,20 @@ class Client(discord.Client):
                 log.error("Could not look at everything: %s: %s", type(error).__name__, error)
             await asyncio.sleep(SWEEP)
 
-    def heard(self, channel, parent=None):
+    def heard(self, channel, parent=None, messages=()):
         """Something happened in a channel, which may be one of ours."""
+        if self.forums.places.get(channel) in TEXT:
+            return self.look([str(id) for id in messages])
         thread = self.get_channel(channel)
         if (parent or getattr(thread, "parent_id", None)) in self.forums.places or self.store.topic(str(channel)):
             self.look([str(channel)])
 
     async def on_message(self, message):
         if not message.author.bot:
-            self.heard(message.channel.id)
+            self.heard(message.channel.id, messages=[message.id])
 
     async def on_raw_message_edit(self, event):
-        self.heard(event.channel_id)
+        self.heard(event.channel_id, messages=[event.message_id])
 
     async def on_raw_message_delete(self, event):
         self.heard(event.channel_id)

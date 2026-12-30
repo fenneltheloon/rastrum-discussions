@@ -58,6 +58,11 @@ EDIT = "mutation($input: UpdateDiscussionCommentInput!) { updateDiscussionCommen
 DELETE = "mutation($input: DeleteDiscussionCommentInput!) { deleteDiscussionComment(input: $input) { comment { id } } }"
 
 
+# GitHub has no way for a program to start a poll, so one from Discord is an
+# ordinary discussion in another category, with its options as a list.
+INSTEAD = {"polls": "general"}
+
+
 class GitHubError(Exception):
     def __init__(self, message, kinds=()):
         super().__init__(message)
@@ -186,6 +191,9 @@ class GitHub:
 
     async def create(self, place, title, post):
         """Makes a topic. Returns its id, that of its opening post, and its address."""
+        place = INSTEAD.get(place, place)
+        if place not in self.categories:
+            raise GitHubError(f"There is no category {place} for this")
         about = {"repositoryId": self.id, "categoryId": self.categories[place]["id"]}
         made = await self.write(CREATE, **about, title=text.quiet(title), body=text.for_github(post))
         made = made["createDiscussion"]["discussion"]

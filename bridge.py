@@ -16,10 +16,6 @@ log = logging.getLogger("discussions")
 # turning it on doesn't copy everything from before.
 WINDOW = timedelta(days=7)
 
-# Where topics start on GitHub only: news is written there, and GitHub has no way
-# for a program to start a poll. Replies are copied both ways here too.
-NOT_TO_GITHUB = {"announcements", "polls"}
-
 
 class SetupError(Exception):
     """Something that the person who runs the bot has to put right."""
@@ -145,8 +141,6 @@ class Bridge:
                 return None, None
             if topic.place not in self.discord.forums:
                 return None, None  # Its forum was deleted, or could not be made.
-            if side is self.discord and topic.place in NOT_TO_GITHUB:
-                return None, None
             made, copy, url = await other.create(topic.place, topic.title, first)
             discussion, thread = (topic.id, made) if side is self.github else (made, topic.id)
             self.store.link(discussion, thread, topic.title)

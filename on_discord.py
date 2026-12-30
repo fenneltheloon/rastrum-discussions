@@ -18,10 +18,7 @@ log = logging.getLogger("discussions")
 # #general is for chatting.
 NAMES = {"q-a": "help", "general": "general-topics"}
 
-# Where nobody starts a post on Discord; anyone can reply.
-CLOSED = {"polls"}
-
-# An ordinary text channel. Each topic is a message in it, with a thread for the
+# An ordinary text channel. Each message in it is a topic, with a thread for the
 # replies. Such a thread has the id of its message, as one in a forum does.
 TEXT = {"announcements"}
 
@@ -35,6 +32,12 @@ def number(url):
     return found and found[1]
 
 
+def headline(message):
+    """A title for a message, which has none: its first line, without Markdown."""
+    line = next(filter(None, (re.sub(r"[*_`#~|>]|https?://\S+", "", s).strip() for s in body(message).splitlines())), "Announcement")
+    return text.shorten(" ".join(line.split()), 100)
+
+
 def body(message):
     # Mentions as names; it also breaks @everyone.
     said = message.clean_content
@@ -43,7 +46,8 @@ def body(message):
         said += "\n\n*Forwarded:*\n\n" + "\n".join("> " + line for line in part.content.splitlines())
     said += "".join(f"\n\n*Sticker: {s.name}*" for s in message.stickers)
     if message.poll:
-        said += f"\n\n*Poll: {message.poll.question}*"
+        said += f"\n\n**{message.poll.question}** ([vote on Discord]({message.jump_url}))\n"
+        said += "\n".join(f"- {a.text}" for a in message.poll.answers)
     # Discord's addresses of files stop working after a day or so.
     if names := ", ".join(f"`{a.filename.replace('`', '')}`" for a in message.attachments):
         said += f"\n\n*Attached, see [the message on Discord]({message.jump_url}):* {names}"
@@ -83,7 +87,7 @@ class Discord:
                 if not forum and place in TEXT:
                     log.error("There is no text channel #%s, so %s is not copied", name, category["name"])
                 elif not forum and place not in known:
-                    forum = await self._make(place, name, category, beside)
+                    forum = await self._make(name, category, beside)
                     log.info("Made the forum #%s", name)
                 if forum:
                     await self._hook(forum.id)
@@ -96,13 +100,10 @@ class Discord:
             elif old := self.forums.pop(place, None):
                 del self.places[old]
 
-    async def _make(self, place, name, category, beside):
-        rights = {}
-        if place in CLOSED:
-            rights[self.guild.default_role] = discord.PermissionOverwrite(send_messages=False, send_messages_in_threads=True)
+    async def _make(self, name, category, beside):
         about = f"{category['description'] or category['name']}\n\nPosts and replies here are also published on GitHub, under your Discord name."
         section = discord.Object(beside.category_id) if beside and beside.category_id else None
-        return await self.guild.create_forum(name, topic=about, category=section, overwrites=rights)
+        return await self.guild.create_forum(name, topic=about, category=section)
 
     async def _hook(self, forum):
         if forum not in self.hooks:
@@ -126,15 +127,24 @@ class Discord:
         )  # fmt: skip
 
     async def recent(self):
-        """The threads in which something may have happened."""
+        """The topics in which something may have happened."""
         found = [t for t in await self.guild.active_threads() if t.parent_id in self.places]
         for id in self.places:
             forum = await self.client.fetch_channel(id)
             found += [t async for t in forum.archived_threads(limit=25)]
+            if self.places[id] in TEXT:
+                found += [m async for m in forum.history(limit=25)]
         return [str(t.id) for t in found]
 
     async def _thread(self, id):
-        thread = await self.client.fetch_channel(int(id))
+        try:
+            thread = await self.client.fetch_channel(int(id))
+        except discord.NotFound:
+            # A message without a thread, which gets one.
+            if not (first := await self._message(id)):
+                raise
+            known = self.store.topic(id)
+            return await first.create_thread(name=text.shorten(known[2], 100) if known else headline(first))
         # Nothing in an archived thread can be changed, and a locked one isn't
         # written to at all.
         if thread.archived and not thread.locked:
@@ -149,7 +159,7 @@ class Discord:
                 message = await channel.fetch_message(int(id))
             except discord.NotFound:
                 continue
-            if message.webhook_id == self.hooks[channel.id].id:
+            if message.type is discord.MessageType.default:
                 return message
 
     async def topic(self, id):
@@ -159,10 +169,14 @@ class Discord:
         except discord.NotFound:
             if not first:
                 return None
+            if not self.store.topic(id):
+                place = self.places[first.channel.id]
+                post = self._post(first, id)
+                return Topic(id=id, title=headline(first), place=place, created=post.created, locked=False, posts=[post],
+                             other=number(post.copy_of))  # fmt: skip
             # Here rather than in `create`, so that it is tried again when the
             # bot was not allowed to.
-            known = self.store.topic(id)
-            thread = await first.create_thread(name=text.shorten(known[2] if known else "Replies", 100))
+            thread = await self._thread(id)
         messages = [m async for m in thread.history(limit=None, oldest_first=True)]
         if first and self.places.get(thread.parent_id) in TEXT:
             messages.insert(0, first)
