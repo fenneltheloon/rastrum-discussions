@@ -77,7 +77,8 @@ class Client(discord.Client):
         while True:
             try:
                 now = await self.github.recent()
-                self.look([topic for topic, state in now.items() if seen.get(topic) != state])
+                # Those that are not in the list anymore may have been deleted.
+                self.look([topic for topic in {**seen, **now} if seen.get(topic) != now.get(topic)])
                 seen = now
             except Exception as error:
                 log.error("Could not ask GitHub: %s: %s", type(error).__name__, error)
@@ -113,6 +114,9 @@ class Client(discord.Client):
 
     async def on_raw_bulk_message_delete(self, event):
         self.heard(event.channel_id)
+
+    async def on_raw_thread_delete(self, event):
+        self.heard(event.thread_id, event.parent_id)
 
     async def on_raw_thread_update(self, event):
         self.heard(event.thread_id, event.parent_id)

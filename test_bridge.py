@@ -83,7 +83,7 @@ class World:
     def channel(self, id):
         thread = self.threads[id]
         meta = {"archived": thread["archived"], "locked": thread["locked"], "auto_archive_duration": 1440,
-                "archive_timestamp": self.clock.isoformat()}  # fmt: skip
+                "archive_timestamp": (self.clock + timedelta(days=2 * thread.get("quiet", 0))).isoformat()}  # fmt: skip
         return {"id": id, "type": 11, "guild_id": GUILD, "parent_id": thread["forum"], "owner_id": "5", "name": thread["name"],
                 "message_count": 1, "member_count": 1, "rate_limit_per_user": 0, "thread_metadata": meta}  # fmt: skip
 
@@ -132,7 +132,7 @@ class World:
                 assert len(body["content"]) <= 2000 and body["allowed_mentions"] == {"parse": []}, body
             assert not thread or not self.threads[thread]["archived"]
             if method == "DELETE":
-                messages = self.threads[thread]["messages"]
+                messages = self.threads[thread]["messages"] if thread else self.news
                 messages.remove(next(m for m in messages if m["id"] == found[1]))
                 return web.Response(status=204)
             if method == "PATCH":
@@ -172,6 +172,9 @@ class World:
             return answer([m for m in reversed(thread["messages"]) if int(m["id"]) > after][-100:])
         if method == "PATCH":
             thread.update(body)
+        if method == "DELETE":
+            del self.threads[found[1]]
+            return web.Response(status=204)
         return answer(self.channel(found[1]))
 
     # GitHub
@@ -184,7 +187,7 @@ class World:
     def discussion(self, title, body, category="q-a", **more):
         number = 300 + len(self.discussions)
         node = self.node(str(number), body, **more)
-        node |= {"id": f"D_{number}", "number": number, "title": title, "locked": False, "category": {"slug": category}, "poll": None, "all": []}
+        node |= {"id": f"D_{number}", "number": number, "title": title, "locked": False, "closed": False, "category": {"slug": category}, "poll": None, "all": []}
         self.discussions[number] = node
         return number
 
@@ -249,6 +252,12 @@ class World:
         if query in (on_github.UPDATE, on_github.EDIT):
             node = self.find(put.get("commentId") or put["discussionId"])
             node.update({k: put[k] for k in ("title", "body") if k in put}, lastEditedAt=self.tick())
+        elif query in (on_github.CLOSE, on_github.REOPEN):
+            self.find(put["discussionId"])["closed"] = query == on_github.CLOSE
+        elif query in (on_github.LOCK, on_github.UNLOCK):
+            self.find(put["lockableId"])["locked"] = query == on_github.LOCK
+        elif query == on_github.DELETE_TOPIC:
+            del self.discussions[self.find(put["id"])["number"]]
         elif query == on_github.DELETE:
             self.find(put["id"])["deletedAt"] = self.tick()
         else:
@@ -401,6 +410,7 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         await self.sync(thread)
         self.assertEqual(self.world.discussions, {})
         self.world.discussions[number] = kept
+        kept["category"] = {"slug": "other"}  # Without a forum.
         del self.world.threads[thread]
         await self.sync(number)
         self.assertEqual(self.world.threads, {})
@@ -447,7 +457,9 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_locked_and_archived(self):
         thread, number = await self.linked()
-        self.world.threads[thread]["archived"] = True
+        self.world.threads[thread].update(archived=True, quiet=True)
+        await self.sync(number)
+        self.assertFalse(self.world.discussions[number]["closed"])
         self.world.comment(number, "late")
         await self.sync(number)
         self.assertFalse(self.world.threads[thread]["archived"])
@@ -455,6 +467,63 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.world.comment(number, "later")
         await self.sync(number)
         self.assertEqual(len(self.world.said(thread)), 3)
+
+    async def test_delete_topics(self):
+        await self.match("q-a", "announcements")
+        thread, number = await self.linked()
+        self.world.forums[HELP + "0"] = self.world.forums.pop(HELP)
+        kept = self.world.threads.pop(thread)
+        await self.sync(number)  # All of the forum is gone.
+        self.assertIn(number, self.world.discussions)
+        self.world.forums[HELP] = self.world.forums.pop(HELP + "0")
+        await self.sync(number)
+        self.assertEqual((self.world.discussions, self.bridge.store.posts(str(number))), ({}, []))
+        # From GitHub, in a forum and in the text channel.
+        ours = self.world.discussion("a", "a"), self.world.discussion("b", "b", "announcements")
+        for number in ours:
+            await self.sync(number)
+        self.assertEqual((len(self.world.threads), len(self.world.news)), (2, 1))
+        self.world.discussions.clear()
+        for number in ours:
+            await self.sync(number)
+        self.assertEqual((self.world.threads, self.world.news), ({}, []))
+        # A message in the text channel, of which the thread stays.
+        thread = self.world.message(None, "News")["id"]
+        self.world.news.append(self.world.message(None, "x") | {"id": thread, "channel_id": NEWS, "content": "News"})
+        await self.sync(thread)
+        self.assertEqual(len(self.world.discussions), 1)
+        self.world.news.clear()
+        await self.sync(thread)
+        self.assertEqual(self.world.discussions, {})
+        self.assertTrue(kept)
+
+    async def test_close_and_lock(self):
+        thread, number = await self.linked()
+        there, here = self.world.threads[thread], self.world.discussions[number]
+        for side, key, value in (
+            (there, "archived", True), (there, "archived", False), (here, "closed", True), (here, "closed", False),
+            (there, "locked", True), (there, "locked", False), (here, "locked", True), (here, "locked", False),
+        ):  # fmt: skip
+            side[key] = value
+            await self.sync(thread)
+            other = there if side is here else here
+            self.assertEqual(other[{"archived": "closed", "closed": "archived", "locked": "locked"}[key]], value)
+        # A comment on a closed one doesn't open it; a message on Discord does.
+        here["closed"] = True
+        await self.sync(thread)
+        self.world.comment(number, "One more thing")
+        await self.sync(number)
+        self.assertEqual((len(self.world.said(thread)), here["closed"], there["archived"]), (3, True, True))
+        self.world.message(thread, "And another")
+        there["archived"] = False
+        await self.sync(thread)
+        self.assertFalse(here["closed"])
+        # One that Discord put away itself is as good as closed, and open.
+        there.update(archived=True, quiet=True)
+        for value in (True, False):
+            here["closed"] = value
+            await self.sync(number)
+            self.assertEqual((here["closed"], there["archived"]), (value, True))
 
     async def test_one_failure(self):
         thread, number = await self.linked()

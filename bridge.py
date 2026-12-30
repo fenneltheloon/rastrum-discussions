@@ -47,6 +47,8 @@ class Topic:
     locked: bool
     posts: list[Post] = field(default_factory=list)  # oldest first
     other: str | None = None  # the other half, where the bot's own words name it
+    closed: bool | None = False  # None: a thread that Discord put away because it was quiet
+    touched: bool = False  # the bot opened the thread again, to write in it
 
     def find(self, id):
         return next((p for p in self.posts if p.id == id), None)
@@ -63,6 +65,8 @@ class Store:
                 discussion TEXT PRIMARY KEY, thread TEXT UNIQUE NOT NULL, title TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS posts (
                 source TEXT PRIMARY KEY, copy TEXT UNIQUE NOT NULL, discussion TEXT NOT NULL, version TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS states (
+                discussion TEXT PRIMARY KEY, closed INTEGER NOT NULL, locked INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS forums (category TEXT PRIMARY KEY, forum TEXT NOT NULL);
         """)
 
@@ -82,6 +86,18 @@ class Store:
 
     def link(self, discussion, thread, title):
         self.db.execute("INSERT OR REPLACE INTO topics VALUES (?, ?, ?)", (discussion, thread, title))
+
+    def unlink(self, discussion):
+        for table in ("topics", "posts", "states"):
+            self.db.execute(f"DELETE FROM {table} WHERE discussion = ?", (discussion,))
+
+    def state(self, discussion):
+        """Whether both halves were closed, and locked, when they were last the same."""
+        closed, locked = self._one("SELECT closed, locked FROM states WHERE discussion = ?", discussion) or (0, 0)
+        return bool(closed), bool(locked)
+
+    def set_state(self, discussion, closed, locked):
+        self.db.execute("INSERT OR REPLACE INTO states VALUES (?, ?, ?)", (discussion, closed, locked))
 
     def copied(self, source):
         """(copy, version) of an original."""
@@ -115,14 +131,47 @@ class Bridge:
         """Brings the topic up to date that has this discussion or thread."""
         if linked := self.store.topic(id):
             here, there = await self.github.topic(linked[0]), await self.discord.topic(linked[1])
+            if not here or not there:
+                return await self._gone(linked[0], linked[1], here, there)
         else:
             here, there = await self._pair(id)
         if not here or not there:
-            return  # One half was deleted, or it isn't for us. The other stays.
+            return  # It isn't for us.
         self._learn(here, there)
         await self._title(here, there)
         await self._delete(here, there)
         await self._copy(here, there)
+        await self._state(here, there)
+
+    async def _gone(self, discussion, thread, here, there):
+        """Deletes the copy of a topic that was deleted. When it was the copy
+        that was deleted, the original stays."""
+        from_discord = self.store.copied(thread) is not None
+        side, copies, copy = (self.discord, self.github, here) if from_discord else (self.github, self.discord, there)
+        if not copy or (there if from_discord else here):
+            return
+        # Not when a whole forum is gone, or the bot can't see the repository.
+        if not await side.standing(copy):
+            log.error("Not deleting the copy of %s: its whole forum is gone", discussion)
+            return
+        with trying("delete", copy.posts[0].url if copy.posts else copy.id):
+            await copies.delete_topic(copy)
+            self.store.unlink(discussion)
+            log.info("Deleted the copy of a topic that was deleted: %s", copy.title)
+
+    async def _state(self, here, there):
+        """Closes and locks both halves, or opens them, after one of them."""
+        closed, locked = self.store.state(here.id)
+        now_closed = not closed if (not closed) in (here.closed, there.closed) else closed
+        now_locked = not locked if (not locked) in (here.locked, there.locked) else locked
+        with trying("close or open", here.id):
+            if (here.closed, here.locked) != (now_closed, now_locked):
+                await self.github.set_state(here, now_closed, now_locked)
+            # One that was put away may stay so, whatever the state.
+            closed_there = False if there.touched else now_closed if there.closed is None else there.closed
+            if (closed_there, there.locked) != (now_closed, now_locked):
+                await self.discord.set_state(there, now_closed, now_locked)
+            self.store.set_state(here.id, now_closed, now_locked)
 
     async def _pair(self, id):
         """Finds or makes the other half of a topic that the store doesn't know."""

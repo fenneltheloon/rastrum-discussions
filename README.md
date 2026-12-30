@@ -36,10 +36,13 @@ name on Discord without losing its category.
   side lets a program vote for somebody. GitHub doesn't let a program start a poll
   either, so one from Discord is an ordinary discussion under General.
 - **Edits** of a post and of a title change the copy.
-- **Deleting** a reply deletes its copy. Deleting only the copy leaves the
-  original, and the bot does not copy it again. A deleted topic stays in the
-  other place, since others may have replied there.
-- **Locked** topics are not written to.
+- **Deleting** a reply or a whole topic deletes its copy, with the replies that
+  others wrote there. Deleting only the copy leaves the original, and the bot does
+  not copy it again. When a whole forum is deleted, nothing on GitHub is.
+- **Closing** and **locking** a topic, and undoing that, does the same on the other
+  side. A message on Discord opens a closed topic again, since Discord does that.
+  A post that Discord itself puts away after some quiet days stays open on GitHub.
+  Nothing is copied to a locked topic.
 
 What is written on Discord is on GitHub within a few seconds, and the other way
 around within half a minute.
