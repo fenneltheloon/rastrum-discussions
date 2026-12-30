@@ -4,12 +4,26 @@ Copies are sent through a webhook in the forum, which lets each have the name
 and the picture of its author.
 """
 
+import logging
 import re
 
 import discord
 
 import text
 from bridge import Post, SetupError, Topic
+
+log = logging.getLogger("discussions")
+
+# The forum of a GitHub category has the name of the category, but for these.
+# #general is for chatting.
+NAMES = {"q-a": "help", "general": "general-topics"}
+
+# Where nobody starts a post on Discord; anyone can reply.
+CLOSED = {"polls"}
+
+# An ordinary text channel. Each topic is a message in it, with a thread for the
+# replies. Such a thread has the id of its message, as one in a forum does.
+TEXT = {"announcements"}
 
 SILENT = discord.AllowedMentions.none()
 SAID = (discord.MessageType.default, discord.MessageType.reply)
@@ -37,22 +51,58 @@ def body(message):
 
 
 class Discord:
-    def __init__(self, client, guild, forums):
-        self.client, self.guild_id = client, int(guild)
-        self.forums = {place: int(id) for place, id in forums.items()}
-        self.places = {id: place for place, id in self.forums.items()}
+    def __init__(self, client, guild, store):
+        self.client, self.guild_id, self.store = client, int(guild), store
+        self.forums = {}  # GitHub category -> forum
+        self.places = {}  # the other way around
         self.hooks = {}  # forum -> webhook
 
-    async def start(self):
-        """Finds or makes the webhooks. Raises when it may not."""
+    async def start(self, categories):
+        """Finds or makes what the bot needs on the server. Raises when it may not."""
         # Asked here, since signing in without it, again and again, would make
         # Discord revoke the token.
         flags = (await self.client.application_info()).flags
         if not (flags.gateway_message_content or flags.gateway_message_content_limited):
             raise SetupError("Turn on Message Content Intent for the bot, in Discord's developer portal.")
         self.guild = await self.client.fetch_guild(self.guild_id)
-        for id in self.places:
-            await self._hook(id)
+        await self.match(categories)
+
+    async def match(self, categories):
+        """Finds the forum of each category, and makes those that are missing."""
+        everything = await self.guild.fetch_channels()
+        kinds = {True: discord.TextChannel, False: discord.ForumChannel}
+        known = self.store.forums()
+        beside = next((c for c in everything if c.name in NAMES.values() and isinstance(c, discord.ForumChannel)), None)
+        for place, category in categories.items():
+            name = NAMES.get(place, place)
+            forums = {c.id: c for c in everything if isinstance(c, kinds[place in TEXT])}
+            named = {c.name: c for c in forums.values()}
+            # By its id first, so that a forum can get another name.
+            forum = forums.get(int(known.get(place, 0))) or named.get(name)
+            try:
+                if not forum and place in TEXT:
+                    log.error("There is no text channel #%s, so %s is not copied", name, category["name"])
+                elif not forum and place not in known:
+                    forum = await self._make(place, name, category, beside)
+                    log.info("Made the forum #%s", name)
+                if forum:
+                    await self._hook(forum.id)
+            except discord.Forbidden as error:
+                log.error("Not copying %s, for a missing permission on Discord: %s", category["name"], error)
+                forum = None
+            if forum:
+                self.store.match(place, str(forum.id))
+                self.forums[place], self.places[forum.id] = forum.id, place
+            elif old := self.forums.pop(place, None):
+                del self.places[old]
+
+    async def _make(self, place, name, category, beside):
+        rights = {}
+        if place in CLOSED:
+            rights[self.guild.default_role] = discord.PermissionOverwrite(send_messages=False, send_messages_in_threads=True)
+        about = f"{category['description'] or category['name']}\n\nPosts and replies here are also published on GitHub, under your Discord name."
+        section = discord.Object(beside.category_id) if beside and beside.category_id else None
+        return await self.guild.create_forum(name, topic=about, category=section, overwrites=rights)
 
     async def _hook(self, forum):
         if forum not in self.hooks:
@@ -91,12 +141,31 @@ class Discord:
             thread = await thread.edit(archived=False)
         return thread
 
+    async def _message(self, id):
+        """The message in a text channel that starts a topic, if it is there."""
+        for place in TEXT & self.forums.keys():
+            channel = await self.client.fetch_channel(self.forums[place])
+            try:
+                message = await channel.fetch_message(int(id))
+            except discord.NotFound:
+                continue
+            if message.webhook_id == self.hooks[channel.id].id:
+                return message
+
     async def topic(self, id):
+        first = await self._message(id)
         try:
             thread = await self.client.fetch_channel(int(id))
         except discord.NotFound:
-            return None
+            if not first:
+                return None
+            # Here rather than in `create`, so that it is tried again when the
+            # bot was not allowed to.
+            known = self.store.topic(id)
+            thread = await first.create_thread(name=text.shorten(known[2] if known else "Replies", 100))
         messages = [m async for m in thread.history(limit=None, oldest_first=True)]
+        if first and self.places.get(thread.parent_id) in TEXT:
+            messages.insert(0, first)
         posts = [self._post(m, thread.id) for m in messages if m.type in SAID]
         opened = bool(posts) and posts[0].id == id
         notices = (text.read_discord(m.content)[1] for m in messages if m.author == self.client.user)
@@ -118,8 +187,11 @@ class Discord:
 
     async def create(self, place, title, post):
         hook = await self._hook(self.forums[place])
+        words, about = text.for_discord(post), {"thread_name": text.shorten(title, 100)}
+        if place in TEXT:
+            words, about = text.for_discord(post, title=title), {}
         made = await hook.send(
-            text.for_discord(post), thread_name=text.shorten(title, 100), username=self._name(post),
+            words, **about, username=self._name(post),
             avatar_url=post.avatar, allowed_mentions=SILENT, wait=True,
         )  # fmt: skip
         # A thread in a forum has the id of its opening post.
@@ -148,7 +220,10 @@ class Discord:
     async def edit(self, topic, id, post, parent, target):
         thread = await self._thread(topic.id)
         hook = await self._hook(thread.parent_id)
-        await hook.edit_message(int(id), content=self._text(topic, post, parent, target), thread=thread, allowed_mentions=SILENT)
+        words, where = self._text(topic, post, parent, target), {"thread": thread}
+        if id == topic.id and topic.place in TEXT:
+            words, where = text.for_discord(post, title=self.store.topic(id)[2]), {}  # In the channel itself.
+        await hook.edit_message(int(id), content=words, **where, allowed_mentions=SILENT)
 
     async def rename(self, topic, title):
         thread = await self._thread(topic.id)

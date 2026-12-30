@@ -16,7 +16,7 @@ REPLIES = f"pageInfo {{ hasNextPage endCursor }} nodes {{ {COMMENT} }}"
 REPOSITORY = """query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     id
-    discussionCategories(first: 100) { nodes { id slug } }
+    discussionCategories(first: 100) { nodes { id slug name description } }
   }
 }"""
 # What changes when somebody does something, for the 50 latest discussions.
@@ -36,6 +36,7 @@ TOPIC = f"""query($owner: String!, $name: String!, $number: Int!, $after: String
     discussion(number: $number) {{
       id number title url body createdAt lastEditedAt locked
       category {{ slug }}
+      poll {{ question options(first: 20) {{ nodes {{ option }} }} }}
       {AUTHOR}
       comments(first: 50, after: $after) {{
         pageInfo {{ hasNextPage endCursor }}
@@ -68,10 +69,10 @@ def when(time):
 
 
 class GitHub:
-    def __init__(self, session, repository, app, key, places, api="https://api.github.com"):
+    def __init__(self, session, repository, app, key, api="https://api.github.com"):
         self.session, self.repository, self.app, self.key, self.api = session, repository, app, key, api
         self.owner = dict(zip(("owner", "name"), repository.split("/")))
-        self.places = places  # category -> anything; those that are copied
+        self.categories = {}  # address of a category -> what GitHub says about it
         self.token, self.expires = None, 0
 
     async def start(self):
@@ -80,11 +81,13 @@ class GitHub:
             self.me = (await self._rest("GET", "/app"))["slug"]
         except (ValueError, jwt.PyJWTError) as error:
             raise SetupError(f"GITHUB_PRIVATE_KEY is not a whole private key: {error}") from None
+        await self.look_up()
+
+    async def look_up(self):
+        """Finds the categories, of which there may be new ones."""
         found = (await self.query(REPOSITORY, **self.owner))["repository"]
         self.id = found["id"]
-        self.categories = {c["slug"]: c["id"] for c in found["discussionCategories"]["nodes"]}
-        if missing := set(self.places) - set(self.categories):
-            raise SetupError(f"{self.repository} has no discussion category {', '.join(sorted(missing))}")
+        self.categories = {c["slug"]: c for c in found["discussionCategories"]["nodes"]}
 
     async def _rest(self, method, path, body=None):
         now = int(time.time())
@@ -142,7 +145,7 @@ class GitHub:
     async def recent(self):
         """Discussion -> something that differs after a change."""
         found = (await self.query(RECENT, **self.owner))["repository"]["discussions"]["nodes"]
-        return {str(d["number"]): str(d) for d in found if d["category"]["slug"] in self.places}
+        return {str(d["number"]): str(d) for d in found}
 
     async def topic(self, id):
         after, posts, replies = None, [], []
@@ -170,10 +173,12 @@ class GitHub:
                 break
             after = node["comments"]["pageInfo"]["endCursor"]
         first = self._post(node)
+        if poll := node["poll"]:
+            options = "\n".join(f"- {o['option']}" for o in poll["options"]["nodes"])
+            first.body = f"{first.body}\n\n**{poll['question']}** ([vote on GitHub]({first.url}))\n{options}".strip()
         notices = (text.read_github(p.body)[1] for p in posts if p.mine)
-        slug = node["category"]["slug"]
         return Topic(
-            id=str(node["number"]), title=node["title"], place=slug if slug in self.places else None,
+            id=str(node["number"]), title=node["title"], place=node["category"]["slug"],
             created=first.created, locked=node["locked"],
             posts=[first] + sorted(posts + replies, key=lambda p: p.created),
             other=first.copy_of or next(filter(None, notices), None),
@@ -181,7 +186,7 @@ class GitHub:
 
     async def create(self, place, title, post):
         """Makes a topic. Returns its id, that of its opening post, and its address."""
-        about = {"repositoryId": self.id, "categoryId": self.categories[place]}
+        about = {"repositoryId": self.id, "categoryId": self.categories[place]["id"]}
         made = await self.write(CREATE, **about, title=text.quiet(title), body=text.for_github(post))
         made = made["createDiscussion"]["discussion"]
         return str(made["number"]), made["id"], made["url"]

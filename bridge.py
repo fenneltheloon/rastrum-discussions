@@ -16,6 +16,10 @@ log = logging.getLogger("discussions")
 # turning it on doesn't copy everything from before.
 WINDOW = timedelta(days=7)
 
+# Where topics start on GitHub only: news is written there, and GitHub has no way
+# for a program to start a poll. Replies are copied both ways here too.
+NOT_TO_GITHUB = {"announcements", "polls"}
+
 
 class SetupError(Exception):
     """Something that the person who runs the bot has to put right."""
@@ -63,10 +67,18 @@ class Store:
                 discussion TEXT PRIMARY KEY, thread TEXT UNIQUE NOT NULL, title TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS posts (
                 source TEXT PRIMARY KEY, copy TEXT UNIQUE NOT NULL, discussion TEXT NOT NULL, version TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS forums (category TEXT PRIMARY KEY, forum TEXT NOT NULL);
         """)
 
     def _one(self, sql, *values):
         return self.db.execute(sql, values).fetchone()
+
+    def forums(self):
+        """GitHub category -> Discord forum."""
+        return dict(self.db.execute("SELECT * FROM forums"))
+
+    def match(self, category, forum):
+        self.db.execute("INSERT OR REPLACE INTO forums VALUES (?, ?)", (category, forum))
 
     def topic(self, id):
         """(discussion, thread, title) of either half."""
@@ -131,6 +143,10 @@ class Bridge:
             first = topic.posts[0]
             if first.mine or first.bot or topic.locked or self.now() - topic.created > WINDOW:
                 return None, None
+            if topic.place not in self.discord.forums:
+                return None, None  # Its forum was deleted, or could not be made.
+            if side is self.discord and topic.place in NOT_TO_GITHUB:
+                return None, None
             made, copy, url = await other.create(topic.place, topic.title, first)
             discussion, thread = (topic.id, made) if side is self.github else (made, topic.id)
             self.store.link(discussion, thread, topic.title)
@@ -164,6 +180,10 @@ class Bridge:
             with trying("rename", copy.id):
                 await side.rename(copy, source.title)
                 self.store.link(here.id, there.id, source.title)
+                # Some copies have the title in the opening post too, so edit that.
+                first = source.posts[0].id if source.posts else ""
+                if copied := self.store.copied(first):
+                    self.store.record(first, copied[0], here.id, "another title")
 
     async def _delete(self, here, there):
         """Deletes the copies of replies that were deleted. Never a whole topic,

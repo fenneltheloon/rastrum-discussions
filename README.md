@@ -11,13 +11,23 @@ replies.
 
 ## What it does
 
-| GitHub category | Discord forum |
+Every category on GitHub has its place on Discord:
+
+| GitHub category | Discord channel |
 | --- | --- |
-| Q&A | `#help` |
-| Show and tell | `#show-and-tell` |
+| Announcements | the text channel `#announcements`, with a thread for the replies to each |
+| Q&A | the forum `#help` |
+| General | the forum `#general-topics` |
+| Polls | the forum `#polls`, with a link to vote on GitHub |
+| any other, also a new one | a forum with the name of the category |
+
+The bot makes the forums that are missing. If one is deleted on Discord, it
+stays deleted, and its category is not copied anymore. A forum can get another
+name on Discord without losing its category.
 
 - **Topics.** A new discussion becomes a forum post and a new forum post becomes a
-  discussion, each with a link to the other. Topics that were more than a week
+  discussion, each with a link to the other. Announcements and polls start on
+  GitHub only. Topics that were more than a week
   old when the bot first saw them are left alone.
 - **Replies** are copied both ways, for as long as the topic exists. On GitHub, a
   reply to a message goes under the comment it belongs to. On Discord it is a
@@ -37,8 +47,8 @@ post is cut off on Discord, with a link to the rest. Files attached on Discord
 are only named, since Discord's addresses for them stop working. `@names` are
 broken, so that a copy notifies nobody. What other bots write is not copied.
 
-What people write in those two forums is public on GitHub too. The forums'
-guidelines on Discord have to say so.
+What people write in these forums and threads is public on GitHub too. The
+forums' guidelines on Discord have to say so; those that the bot makes do.
 
 ## Setting it up
 
@@ -54,9 +64,9 @@ and the repository:
 1. Copy the *Application ID* from *General Information*, put it in this
    address, and open it to add the bot to the server. The number is the
    permissions: to see channels and their history, to write messages with links,
-   and to manage threads and webhooks.
+   to start threads, and to manage channels, threads and webhooks.
    ```
-   https://discord.com/oauth2/authorize?client_id=APPLICATION_ID&scope=bot&permissions=292594732032
+   https://discord.com/oauth2/authorize?client_id=APPLICATION_ID&scope=bot&permissions=326954470416
    ```
 1. [Make
    a GitHub App](https://github.com/settings/apps/new?name=Rastrum+forum&url=https://github.com/fenneltheloon/rastrum&public=false&webhook_active=false&discussions=write); the link fills in the form. Its name is who the copies on
@@ -68,6 +78,9 @@ and the repository:
    key has to be indented like the first.
    [`compose.yaml`](compose.yaml) is that file.
 
+If only some may write in `#announcements`, give the bot's role *Create Public
+Threads* in that channel, and give everyone *Send Messages in Threads*.
+
 On TrueNAS, that goes in *Apps → Discover Apps → Install via YAML*. The app's
 log says `Copying between fenneltheloon/rastrum and Discord` when all is well, and
 otherwise what is missing.
@@ -77,9 +90,7 @@ The *Bot* workflow publishes the image after each change on
 *Package settings → Change visibility*. To take a new version, pull the
 image again and restart the container.
 
-To link another category, add it to `FORUMS` in `main.py` with the ID of its
-channel, which has to be a forum. In Discord, turn on *Developer Mode*
-under *Advanced*, and right-click a channel to copy its ID.
+Which category goes where is in `NAMES`, `CLOSED` and `TEXT` in `on_discord.py`.
 
 ## How it works
 

@@ -23,11 +23,12 @@ from on_discord import Discord
 from on_github import GitHub
 
 NOW = datetime(2027, 1, 10, tzinfo=timezone.utc)
-GUILD, HELP, BOT, HOOK = "100000000000000001", "100000000000000002", "100000000000000003", "100000000000000004"
+GUILD, HELP, BOT, HOOK, NEWS = "100000000000000001", "100000000000000002", "100000000000000003", "100000000000000004", "100000000000000005"
 KEY = rsa.generate_private_key(65537, 2048).private_bytes(
     serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()
 )
 ANN = {"id": "5", "username": "ann", "global_name": "Ann", "discriminator": "0", "avatar": None}
+EVERYONE = {"id": GUILD, "name": "@everyone", "color": 0, "hoist": False, "position": 0, "permissions": "0", "managed": False, "mentionable": False}
 ME = {"id": BOT, "username": "Rastrum", "global_name": None, "discriminator": "0", "avatar": None, "bot": True}
 
 
@@ -43,6 +44,13 @@ class World:
         self.clock = NOW - timedelta(hours=1)
         self.threads, self.discussions, self.writes, self.hook, self.intent = {}, {}, [], False, True
         self.refuse = None
+        self.forums = {HELP: {"type": 15, "name": "help", "parent_id": "100000000000000008", "permission_overwrites": []},
+                       NEWS: {"type": 0, "name": "announcements", "parent_id": None, "permission_overwrites": []}}  # fmt: skip
+        self.news, self.threadless = [], False
+        self.categories = ["q-a"]
+
+    def forum(self, id):
+        return {"id": id, "guild_id": GUILD, "position": 1, "available_tags": [], "nsfw": False, **self.forums[id]}
 
     def tick(self):
         self.clock += timedelta(seconds=1)
@@ -66,7 +74,7 @@ class World:
 
     def thread(self, name, content, **more):
         first = self.message(None, content, **more)
-        self.threads[first["id"]] = {"name": name, "messages": [first], "archived": False, "locked": False}
+        self.threads[first["id"]] = {"name": name, "messages": [first], "forum": HELP, "archived": False, "locked": False}
         return first["id"]
 
     def said(self, thread):
@@ -76,7 +84,7 @@ class World:
         thread = self.threads[id]
         meta = {"archived": thread["archived"], "locked": thread["locked"], "auto_archive_duration": 1440,
                 "archive_timestamp": self.clock.isoformat()}  # fmt: skip
-        return {"id": id, "type": 11, "guild_id": GUILD, "parent_id": HELP, "owner_id": "5", "name": thread["name"],
+        return {"id": id, "type": 11, "guild_id": GUILD, "parent_id": thread["forum"], "owner_id": "5", "name": thread["name"],
                 "message_count": 1, "member_count": 1, "rate_limit_per_user": 0, "thread_metadata": meta}  # fmt: skip
 
     async def discord(self, request):
@@ -91,15 +99,25 @@ class World:
                    "bot_require_code_grant": False, "verify_key": "", "owner": ANN, "flags": self.intent << 19}  # fmt: skip
             return answer(app)
         if path == f"/guilds/{GUILD}":
-            return answer({"id": GUILD, "name": "Rastrum", "roles": [], "emojis": [], "features": []})
+            return answer({"id": GUILD, "name": "Rastrum", "roles": [EVERYONE], "emojis": [], "features": []})
+        if path == f"/guilds/{GUILD}/channels":
+            if method == "POST":
+                if self.refuse == "forum":
+                    return answer({"code": 50013, "message": "Missing Permissions"}, status=403)
+                id = str(int(HELP) + 10 + len(self.forums))
+                self.forums[id] = {"type": body["type"], "name": body["name"], "topic": body["topic"], "parent_id": body["parent_id"],
+                                   "permission_overwrites": body["permission_overwrites"]}  # fmt: skip
+                return answer(self.forum(id))
+            return answer([{"id": "100000000000000009", "type": 0, "guild_id": GUILD, "name": "ideas", "position": 0,
+                            "permission_overwrites": [], "nsfw": False}, *map(self.forum, self.forums)])  # fmt: skip
         if path == f"/guilds/{GUILD}/threads/active":
             return answer({"threads": [self.channel(t) for t in self.threads], "members": []})
-        if path == f"/channels/{HELP}/threads/archived/public":
+        if re.fullmatch(r"/channels/\d+/threads/archived/public", path):
             return answer({"threads": [], "members": [], "has_more": False})
-        if path == f"/channels/{HELP}":
-            return answer({"id": HELP, "type": 15, "guild_id": GUILD, "name": "help", "position": 1,
-                                      "permission_overwrites": [], "available_tags": [], "nsfw": False})  # fmt: skip
-        if path == f"/channels/{HELP}/webhooks":
+        if found := re.fullmatch(r"/channels/(\d+)", path):
+            if found[1] in self.forums:
+                return answer(self.forum(found[1]))
+        if re.fullmatch(r"/channels/\d+/webhooks", path):
             if method == "POST":
                 self.hook = True
                 return answer(hook)
@@ -118,14 +136,26 @@ class World:
                 messages.remove(next(m for m in messages if m["id"] == found[1]))
                 return web.Response(status=204)
             if method == "PATCH":
-                message = next(m for m in self.threads[thread]["messages"] if m["id"] == found[1])
+                message = next(m for m in (self.threads[thread]["messages"] if thread else self.news) if m["id"] == found[1])
                 message.update(content=body["content"], edited_timestamp=self.tick())
                 return answer(message)
             author = {"id": HOOK, "username": body["username"], "discriminator": "0000", "avatar": None, "bot": True}
             if name := body.get("thread_name"):
                 id = self.thread(name, body["content"], author=author, webhook_id=HOOK)
                 return answer(self.threads[id]["messages"][0])
-            return answer(self.message(thread, body["content"], author, webhook_id=HOOK))
+            message = self.message(thread, body["content"], author, webhook_id=HOOK)
+            if not thread:
+                self.news.append(message | {"channel_id": NEWS})
+            return answer(message)
+        if found := re.fullmatch(rf"/channels/{NEWS}/messages/(\d+)(/threads)?", path):
+            message = next((m for m in self.news if m["id"] == found[1]), None)
+            if found[2]:
+                if self.threadless:
+                    return answer({"code": 50013, "message": "Missing Permissions"}, status=403)
+                self.threads[found[1]] = {"name": body["name"], "messages": [], "forum": NEWS, "archived": False, "locked": False}
+                self.message(found[1], "", type=21)
+                return answer(self.channel(found[1]))
+            return answer(message) if message else gone
         found = re.fullmatch(r"/channels/(\d+)(/messages)?(?:/(\d+))?", path)
         if not found or found[1] not in self.threads:
             return gone
@@ -152,7 +182,7 @@ class World:
     def discussion(self, title, body, category="q-a", **more):
         number = 300 + len(self.discussions)
         node = self.node(str(number), body, **more)
-        node |= {"id": f"D_{number}", "number": number, "title": title, "locked": False, "category": {"slug": category}, "all": []}
+        node |= {"id": f"D_{number}", "number": number, "title": title, "locked": False, "category": {"slug": category}, "poll": None, "all": []}
         self.discussions[number] = node
         return number
 
@@ -194,7 +224,7 @@ class World:
         if put:
             self.writes.append(("GitHub", re.search(r"\{ ?\n?\s*(\w+)", query[query.index(")") :])[1], put))
         if query == on_github.REPOSITORY:
-            return {"repository": {"id": "R", "discussionCategories": {"nodes": [{"id": "C", "slug": "q-a"}]}}}
+            return {"repository": {"id": "R", "discussionCategories": {"nodes": [{"id": "C", "slug": c, "name": c.title(), "description": "What."} for c in self.categories]}}}
         if query == on_github.TOPIC:
             node = self.discussions.get(given["number"])
             if not node:
@@ -242,12 +272,14 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.session = aiohttp.ClientSession()
         self.client = discord.Client(intents=discord.Intents.none())
         await self.client.login("token")
-        self.github = GitHub(self.session, "o/r", "1", KEY, {"q-a": HELP}, base + "/github")
+        self.github = GitHub(self.session, "o/r", "1", KEY, base + "/github")
         self.github.pause = 0
-        self.discord = Discord(self.client, GUILD, {"q-a": HELP})
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.db.close)
+        self.discord = Discord(self.client, GUILD, self.store)
         await self.github.start()
-        await self.discord.start()
-        self.restart()
+        await self.discord.start(self.github.categories)
+        self.bridge = Bridge(self.github, self.discord, self.store, lambda: NOW)
 
     async def asyncTearDown(self):
         discord.http.Route.BASE = self.real
@@ -452,10 +484,84 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         thread, _ = await self.linked()
         self.assertEqual(await self.discord.recent(), [thread])
 
+    async def match(self, *categories):
+        self.world.categories = categories
+        await self.github.look_up()
+        await self.discord.match(self.github.categories)
+        return {f["name"]: f for f in self.world.forums.values() if f["type"] == 15}
+
+    async def test_all_categories(self):
+        made = await self.match("q-a", "ideas", "general", "polls")
+        # The text channel #ideas is not a forum.
+        self.assertEqual(list(made), ["help", "ideas", "general-topics", "polls"])
+        self.assertEqual(made["ideas"]["parent_id"], 100000000000000008)
+        self.assertIn("published on GitHub", made["ideas"]["topic"])
+        self.assertEqual([bool(f["permission_overwrites"]) for f in made.values()], [False, False, False, True])
+        self.assertEqual(int(made["polls"]["permission_overwrites"][0]["deny"]), 1 << 11)
+        number = self.world.discussion("Idea", "x", "ideas")
+        await self.sync(number)
+        self.assertEqual(len(self.world.threads), 1)
+        # A forum can get another name, and one that was deleted isn't made again.
+        made["help"]["name"] = "questions"
+        gone = next(id for id, f in self.world.forums.items() if f["name"] == "ideas")
+        del self.world.forums[gone]
+        self.assertEqual(list(await self.match("q-a", "ideas")), ["questions", "general-topics", "polls"])
+        self.assertNotIn("ideas", self.discord.forums)
+
+    async def test_announcements(self):
+        await self.match("q-a", "announcements")
+        self.assertEqual(self.discord.forums["announcements"], int(NEWS))
+        number = self.world.discussion("Version 1", "It is here.", "announcements")
+        self.world.threadless = True
+        with self.assertRaises(discord.Forbidden):
+            await self.bridge.sync(str(number))
+        self.world.threadless = False
+        await self.sync(number)
+        news, = self.world.news
+        self.assertTrue(news["content"].startswith("## Version 1\nIt is here.\n-# [bea on GitHub](<"))
+        thread = news["id"]
+        self.assertEqual(self.world.threads[thread]["name"], "Version 1")
+        self.world.message(thread, "Great")
+        self.world.comment(number, "Thanks")
+        self.world.discussions[number].update(body="It is out.", lastEditedAt=self.world.tick())
+        await self.sync(number)
+        self.world.discussions[number]["title"] = "Version 1.0"
+        await self.sync(number)
+        self.assertEqual(len(self.world.bodies(number)), 3)
+        self.assertTrue(self.world.said(thread)[-1].startswith("Thanks"))
+        self.assertTrue(self.world.news[0]["content"].startswith("## Version 1.0\nIt is out."))
+        self.assertEqual(self.world.threads[thread]["name"], "Version 1.0")
+        made = len(self.world.writes)
+        self.restart()
+        self.discord.store = self.bridge.store
+        await self.sync(number)
+        self.assertEqual(self.world.writes[made:], [])
+        self.assertEqual(len(self.bridge.store.posts(str(number))), 3)
+
+    async def test_forum_refused(self):
+        self.world.refuse = "forum"
+        await self.match("q-a", "ideas")
+        self.assertEqual(list(self.discord.forums), ["q-a"])
+        self.world.refuse = None
+        await self.match("q-a", "ideas")
+        self.assertEqual(list(self.discord.forums), ["q-a", "ideas"])
+
+    async def test_polls(self):
+        await self.match("q-a", "polls")
+        number = self.world.discussion("Clef?", "", "polls")
+        self.world.discussions[number]["poll"] = {"question": "Which?", "options": {"nodes": [{"option": "C"}, {"option": "G"}]}}
+        await self.sync(number)
+        (thread, made), = self.world.threads.items()
+        self.assertTrue(made["messages"][0]["content"].startswith("**Which?** ([vote on GitHub](https://github.com/o/r/discussions/300))\n- C\n- G\n-#"))
+        mine = self.world.thread("Mine", "x")
+        self.world.threads[mine]["forum"] = str(self.discord.forums["polls"])
+        await self.sync(mine)
+        self.assertEqual(len(self.world.discussions), 1)
+
     async def test_missing_intent(self):
         self.world.intent = False
         with self.assertRaises(SetupError):
-            await self.discord.start()
+            await self.discord.start(self.github.categories)
 
     async def test_bad_key(self):
         self.github.key = "nonsense"

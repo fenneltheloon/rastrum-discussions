@@ -20,12 +20,6 @@ from on_github import GitHub, GitHubError
 
 GUILD = "1587723254880014481"
 
-# GitHub category (the end of its address) -> Discord forum channel.
-FORUMS = {
-    "q-a": "1587726689901879346",  # help
-    "show-and-tell": "1587727337817116772",  # show-and-tell
-}
-
 POLL = 20  # seconds between questions to GitHub
 SWEEP = 30 * 60  # seconds between looks at everything recent, for what was missed
 
@@ -39,10 +33,10 @@ class Client(discord.Client):
         super().__init__(intents=intents, max_ratelimit_timeout=60)
         self.github = GitHub(
             session, os.environ.get("GITHUB_REPOSITORY") or "fenneltheloon/rastrum",
-            os.environ["GITHUB_APP_ID"].strip(), os.environ["GITHUB_PRIVATE_KEY"], FORUMS,
+            os.environ["GITHUB_APP_ID"].strip(), os.environ["GITHUB_PRIVATE_KEY"],
         )  # fmt: skip
-        self.forums = Discord(self, GUILD, FORUMS)
         self.store = Store(os.environ.get("DATABASE") or "/data/discussions.db")
+        self.forums = Discord(self, GUILD, self.store)
         self.bridge = Bridge(self.github, self.forums, self.store)
         self.waiting = {}  # topics where something happened, in order
         self.later = {}  # topics to look at when there is nothing else to do
@@ -52,9 +46,9 @@ class Client(discord.Client):
     async def setup_hook(self):
         # Signed in to Discord, but not connected yet.
         await self.github.start()
-        await self.forums.start()
+        await self.forums.start(self.github.categories)
         self.jobs = [asyncio.create_task(job()) for job in (self.worker, self.poll, self.sweep)]
-        log.info("Copying between %s and Discord", self.github.repository)
+        log.info("Copying between %s and Discord: %s", self.github.repository, ", ".join(self.forums.forums))
 
     def look(self, topics, later=False):
         (self.later if later else self.waiting).update(dict.fromkeys(topics))
@@ -92,6 +86,8 @@ class Client(discord.Client):
     async def sweep(self):
         while True:
             try:
+                await self.github.look_up()
+                await self.forums.match(self.github.categories)
                 self.look([*await self.github.recent(), *await self.forums.recent()], later=True)
             except Exception as error:
                 log.error("Could not look at everything: %s: %s", type(error).__name__, error)
