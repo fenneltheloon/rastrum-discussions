@@ -6,11 +6,13 @@ and the picture of its author.
 
 import logging
 import re
+from datetime import timedelta
 
 import discord
 
 import text
 from bridge import Post, SetupError, Topic
+from on_github import INSTEAD
 
 log = logging.getLogger("discussions")
 
@@ -136,7 +138,9 @@ class Discord:
                 found += [m async for m in forum.history(limit=25)]
         return [str(t.id) for t in found]
 
-    async def _thread(self, id):
+    async def _thread(self, topic):
+        """The topic's thread, to write in."""
+        id = topic.id
         try:
             thread = await self.client.fetch_channel(int(id))
         except discord.NotFound:
@@ -148,6 +152,7 @@ class Discord:
         # Nothing in an archived thread can be changed, and a locked one isn't
         # written to at all.
         if thread.archived and not thread.locked:
+            topic.touched = True
             thread = await thread.edit(archived=False)
         return thread
 
@@ -176,19 +181,24 @@ class Discord:
                              other=number(post.copy_of))  # fmt: skip
             # Here rather than in `create`, so that it is tried again when the
             # bot was not allowed to.
-            thread = await self._thread(id)
+            thread = await self._thread(Topic(id, "", None, first.created_at, False))
+        if not first and self.places.get(thread.parent_id) in TEXT:
+            return None  # Of a deleted message, its thread stays.
         messages = [m async for m in thread.history(limit=None, oldest_first=True)]
         if first and self.places.get(thread.parent_id) in TEXT:
             messages.insert(0, first)
         posts = [self._post(m, thread.id) for m in messages if m.type in SAID]
         opened = bool(posts) and posts[0].id == id
         notices = (text.read_discord(m.content)[1] for m in messages if m.author == self.client.user)
+        # Discord also archives a thread by itself, after some time without messages.
+        last = messages[-1].created_at if messages else discord.utils.snowflake_time(thread.id)
+        quiet = thread.archived and thread.archive_timestamp >= last + timedelta(minutes=thread.auto_archive_duration)
         other = (posts[0].copy_of if opened else None) or next(filter(None, notices), None)
         return Topic(
             # Without its opening post there is nothing to make a topic of.
             id=id, title=thread.name, place=self.places.get(thread.parent_id) if opened else None,
             created=thread.created_at or discord.utils.snowflake_time(thread.id), locked=thread.locked,
-            posts=posts, other=number(other),
+            closed=None if quiet else thread.archived, posts=posts, other=number(other),
         )  # fmt: skip
 
     @staticmethod
@@ -212,11 +222,11 @@ class Discord:
         return str(made.id), str(made.id), self.url(made.id)
 
     async def notice(self, topic, number, url):
-        thread = await self._thread(topic.id)
+        thread = await self._thread(topic)
         await thread.send(text.notice_for_discord(url), allowed_mentions=SILENT)
 
     async def reply(self, topic, post, parent, target):
-        thread = await self._thread(topic.id)
+        thread = await self._thread(topic)
         hook = await self._hook(thread.parent_id)
         try:
             made = await hook.send(
@@ -232,7 +242,7 @@ class Discord:
         )  # fmt: skip
 
     async def edit(self, topic, id, post, parent, target):
-        thread = await self._thread(topic.id)
+        thread = await self._thread(topic)
         hook = await self._hook(thread.parent_id)
         words, where = self._text(topic, post, parent, target), {"thread": thread}
         if id == topic.id and topic.place in TEXT:
@@ -240,13 +250,37 @@ class Discord:
         await hook.edit_message(int(id), content=words, **where, allowed_mentions=SILENT)
 
     async def rename(self, topic, title):
-        thread = await self._thread(topic.id)
+        thread = await self._thread(topic)
         await thread.edit(name=text.shorten(title, 100))
 
     async def delete(self, topic, id):
-        thread = await self._thread(topic.id)
+        thread = await self._thread(topic)
         hook = await self._hook(thread.parent_id)
         await hook.delete_message(int(id), thread=thread)
+
+    async def set_state(self, topic, closed, locked):
+        thread = await self.client.fetch_channel(int(topic.id))
+        await thread.edit(archived=closed, locked=locked)
+
+    async def delete_topic(self, topic):
+        """Deletes the thread, and in a text channel its message."""
+        thread = await self.client.fetch_channel(int(topic.id))
+        if self.places.get(thread.parent_id) in TEXT:
+            hook = await self._hook(thread.parent_id)
+            await hook.delete_message(int(topic.id))
+        await thread.delete()
+
+    async def standing(self, copy):
+        """Whether the forums are still there in which this discussion can have
+        been written, so that a thread that isn't there was deleted by itself."""
+        for place in [p for p in {copy.place, *INSTEAD} if INSTEAD.get(p, p) == copy.place]:
+            if place not in self.forums and place != copy.place:
+                continue
+            try:
+                await self.client.fetch_channel(self.forums[place])
+            except (KeyError, discord.NotFound):
+                return False
+        return True
 
     async def gone(self, topic, id):
         thread = await self.client.fetch_channel(int(topic.id))

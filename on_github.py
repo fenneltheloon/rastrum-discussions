@@ -24,7 +24,7 @@ RECENT = """query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     discussions(first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
-        number title locked updatedAt lastEditedAt
+        number title locked closed updatedAt lastEditedAt
         category { slug }
         comments(last: 30) { totalCount nodes { id updatedAt deletedAt replies { totalCount } } }
       }
@@ -34,7 +34,7 @@ RECENT = """query($owner: String!, $name: String!) {
 TOPIC = f"""query($owner: String!, $name: String!, $number: Int!, $after: String) {{
   repository(owner: $owner, name: $name) {{
     discussion(number: $number) {{
-      id number title url body createdAt lastEditedAt locked
+      id number title url body createdAt lastEditedAt locked closed
       category {{ slug }}
       poll {{ question options(first: 20) {{ nodes {{ option }} }} }}
       {AUTHOR}
@@ -55,6 +55,11 @@ CREATE = """mutation($input: CreateDiscussionInput!) {
 UPDATE = "mutation($input: UpdateDiscussionInput!) { updateDiscussion(input: $input) { discussion { id } } }"
 ADD = f"mutation($input: AddDiscussionCommentInput!) {{ addDiscussionComment(input: $input) {{ comment {{ {COMMENT} }} }} }}"
 EDIT = "mutation($input: UpdateDiscussionCommentInput!) { updateDiscussionComment(input: $input) { comment { id } } }"
+CLOSE = "mutation($input: CloseDiscussionInput!) { closeDiscussion(input: $input) { discussion { id } } }"
+REOPEN = "mutation($input: ReopenDiscussionInput!) { reopenDiscussion(input: $input) { discussion { id } } }"
+LOCK = "mutation($input: LockLockableInput!) { lockLockable(input: $input) { clientMutationId } }"
+UNLOCK = "mutation($input: UnlockLockableInput!) { unlockLockable(input: $input) { clientMutationId } }"
+DELETE_TOPIC = "mutation($input: DeleteDiscussionInput!) { deleteDiscussion(input: $input) { clientMutationId } }"
 DELETE = "mutation($input: DeleteDiscussionCommentInput!) { deleteDiscussionComment(input: $input) { comment { id } } }"
 
 
@@ -184,7 +189,7 @@ class GitHub:
         notices = (text.read_github(p.body)[1] for p in posts if p.mine)
         return Topic(
             id=str(node["number"]), title=node["title"], place=node["category"]["slug"],
-            created=first.created, locked=node["locked"],
+            created=first.created, locked=node["locked"], closed=node["closed"],
             posts=[first] + sorted(posts + replies, key=lambda p: p.created),
             other=first.copy_of or next(filter(None, notices), None),
         )  # fmt: skip
@@ -222,6 +227,22 @@ class GitHub:
 
     async def delete(self, topic, id):
         await self.write(DELETE, id=id)
+
+    async def set_state(self, topic, closed, locked):
+        id = topic.posts[0].id
+        if topic.closed != closed:
+            await self.write(CLOSE if closed else REOPEN, discussionId=id)
+        if topic.locked != locked:
+            await self.write(LOCK if locked else UNLOCK, lockableId=id)
+
+    async def delete_topic(self, topic):
+        await self.write(DELETE_TOPIC, id=topic.posts[0].id)
+
+    async def standing(self, copy):
+        """Whether the bot still sees the repository, so that a discussion that
+        isn't there was deleted. Raises when it doesn't."""
+        await self.look_up()
+        return True
 
     async def gone(self, topic, id):
         try:
